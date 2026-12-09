@@ -2,6 +2,7 @@ package dev.oakheart.oakrewind;
 
 import dev.oakheart.oakrewind.config.ConfigManager;
 import io.papermc.paper.block.TileStateInventoryHolder;
+import org.bukkit.Axis;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -9,11 +10,13 @@ import org.bukkit.Particle;
 import org.bukkit.SoundCategory;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Campfire;
 import org.bukkit.block.Chest;
 import org.bukkit.block.Furnace;
 import org.bukkit.block.Container;
+import org.bukkit.block.data.Orientable;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
@@ -108,9 +111,17 @@ public class WorldRebuildHandler {
         // it puts back a bare MOVING_PISTON: invisible, never completing, and impossible to build
         // into, surviving restarts. Untouched, the push simply finishes on the next tick.
         final List<BlockState> states = new ArrayList<>();
+        // Blocks that stood legitimately before the blast (a torch on its wall, a portal in
+        // its frame). Checked while everything is still in place, and checked again once the
+        // rebuild is done: see BlockRebuilder#settle.
+        final List<BlockState> supported = new ArrayList<>();
         for (Block block : blocks) {
             if (!block.getType().isAir() && isRebuildable(block)) {
-                states.add(block.getState());
+                BlockState state = block.getState();
+                states.add(state);
+                if (isSupported(block)) {
+                    supported.add(state);
+                }
             }
         }
 
@@ -131,7 +142,48 @@ public class WorldRebuildHandler {
         }
 
         // Schedule rebuild
-        blockRebuilders.add(new BlockRebuilder(states, onComplete));
+        blockRebuilders.add(new BlockRebuilder(states, supported, onComplete));
+    }
+
+    /**
+     * Whether the block can stand where it is: a torch has its wall, a flower its soil, a
+     * portal block its frame. Blocks are restored without physics (the rebuild order would
+     * otherwise pop every torch placed before its wall), so nothing else ever asks.
+     */
+    private static boolean isSupported(Block block) {
+        if (block.getType() == Material.NETHER_PORTAL) {
+            return isPortalFramed(block);
+        }
+        return block.canPlace(block.getBlockData());
+    }
+
+    /**
+     * A portal block is never rejected by the survival check: the game removes an unframed
+     * one through neighbour updates, which a physics-free restore skips. Each side in the
+     * portal's plane, and above and below, must be more portal or obsidian.
+     */
+    private static boolean isPortalFramed(Block block) {
+        if (!(block.getBlockData() instanceof Orientable orientable)) {
+            return true;
+        }
+        BlockFace side = orientable.getAxis() == Axis.Z ? BlockFace.NORTH : BlockFace.EAST;
+        for (BlockFace face : new BlockFace[]{BlockFace.UP, BlockFace.DOWN, side, side.getOppositeFace()}) {
+            Material neighbour = block.getRelative(face).getType();
+            if (neighbour != Material.NETHER_PORTAL && neighbour != Material.OBSIDIAN) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** @return an active rebuilder that still has to restore a block touching {@code block}, or null */
+    private BlockRebuilder rebuilderPendingNextTo(Block block) {
+        for (final BlockRebuilder rebuilder : blockRebuilders) {
+            if (rebuilder.hasPendingNextTo(block)) {
+                return rebuilder;
+            }
+        }
+        return null;
     }
 
     /** Whether this plugin takes custody of the block. See {@link #rebuild(List, Runnable)}. */
@@ -333,16 +385,21 @@ public class WorldRebuildHandler {
         // scheduled tick at the configured min delay — roughly a few seconds of
         // standing in the last open spot of the crater.
         private static final int MAX_DEFERRALS = 100;
+        private static final long SETTLE_DELAY_TICKS = 20L;
 
         private final List<BlockState> states;
+        private final List<BlockState> supported;
         private final Runnable onComplete;
         private final Map<BlockState, Integer> deferrals = new IdentityHashMap<>();
         private BukkitTask task = null;
+        private boolean finishedEarly = false;
         private long blocksRebuilt = 0;
         private boolean completed = false;
 
-        public BlockRebuilder(final List<BlockState> states, final Runnable onComplete) {
+        public BlockRebuilder(final List<BlockState> states, final List<BlockState> supported,
+                              final Runnable onComplete) {
             this.states = states;
+            this.supported = supported;
             this.onComplete = onComplete;
             if (this.states.isEmpty()) {
                 return;
@@ -414,9 +471,64 @@ public class WorldRebuildHandler {
             states.sort(new BlockDistanceComparator(center));
         }
 
+        /**
+         * Removes restored blocks whose support went away while the rebuild was pending.
+         *
+         * <p>A torch whose wall survived the blast is restored onto that wall. If a player
+         * mined the wall in the meantime, the physics-free restore left the torch floating,
+         * and the same trick made redstone, ladders and carpets hover and single portal
+         * blocks stand in any frame. Once every block is back, each one that stood
+         * legitimately before the blast is checked again and broken the way the game would
+         * have broken it: dropping as an item, or vanishing for a portal block. Blocks that
+         * were already unsupported before the blast (decorative builds) are left alone.
+         *
+         * <p>Runs a second after the last block is placed, so light has settled for the blocks
+         * whose survival depends on it (crops, mushrooms). A block whose support is still
+         * missing because a second, later explosion took it is not broken: it is handed to
+         * that explosion's rebuilder and checked when its blocks are back.
+         */
+        private void settle() {
+            for (final BlockState state : supported) {
+                Block block = state.getBlock();
+                // Replaced since, or already taken out by an earlier break's physics
+                if (block.getType() != state.getType() || isSupported(block)) {
+                    continue;
+                }
+                BlockRebuilder pending = rebuilderPendingNextTo(block);
+                if (pending != null) {
+                    pending.supported.add(state);
+                    continue;
+                }
+                if (block.getType() == Material.NETHER_PORTAL) {
+                    block.setType(Material.AIR, true);
+                } else {
+                    block.breakNaturally();
+                }
+            }
+            supported.clear();
+        }
+
+        /** Whether this rebuilder still has to restore a block touching {@code block}. */
+        private boolean hasPendingNextTo(Block block) {
+            for (final BlockState state : states) {
+                if (state.getWorld().equals(block.getWorld())
+                        && Math.abs(state.getX() - block.getX())
+                        + Math.abs(state.getY() - block.getY())
+                        + Math.abs(state.getZ() - block.getZ()) == 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void finish() {
             task = null;
             WorldRebuildHandler.this.blockRebuilders.remove(this);
+            // Not when finished early (shutdown, reload): the scheduler is going away, and a
+            // rebuild cut short is not one a player timed.
+            if (!supported.isEmpty() && !finishedEarly && plugin.isEnabled()) {
+                plugin.getServer().getScheduler().runTaskLater(plugin, this::settle, SETTLE_DELAY_TICKS);
+            }
 
             // Guarded: finish() is reachable both from the normal run() path and from
             // finishNow(), and the callback must not fire twice.
@@ -505,6 +617,7 @@ public class WorldRebuildHandler {
         }
 
         public void finishNow() {
+            finishedEarly = true;
             if (task != null) {
                 task.cancel();
             }

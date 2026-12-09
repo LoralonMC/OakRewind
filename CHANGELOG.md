@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-09
+
+### Fixed
+
+- A block restored after an explosion stayed in place when its support had been mined while
+  the rebuild was pending: blocks come back without physics, so torches, redstone, ladders,
+  carpets and flowers were left floating, and single nether portal blocks stood in any frame.
+  One second after a rebuild finishes, every restored block that was properly supported before
+  the blast is checked again and, if its support is gone, broken as the game would break it
+  (it drops as an item; a portal block vanishes). Blocks that were already unsupported before
+  the blast are left as they were, and a block whose support is waiting on a later explosion's
+  rebuild is checked when that one finishes. Rebuilds finished early by a shutdown or reload
+  are not checked.
+
 ## [1.2.2] - 2026-11-01
 
 ### Security
